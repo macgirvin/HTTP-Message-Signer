@@ -221,6 +221,36 @@ final class HttpMessageSignerTest extends TestCase
         $this->assertFalse($this->signer->verifyRequest($signed->withHeader('Host', 'attacker.example')));
     }
 
+    public function testMldsa44PemKeySignatures(): void
+    {
+        $this->privateKey = file_get_contents(__DIR__ . '/keys/mldsa44-private.pem');
+        $this->publicKey = file_get_contents(__DIR__ . '/keys/mldsa44-public.pem');
+
+        $this->signer = (new HttpMessageSigner())
+            ->setPrivateKey($this->privateKey)
+            ->setPublicKey($this->publicKey)
+            ->setKeyId('test-key')
+            ->setAlgorithm('mldsa-44')
+            ->setCreated(time());
+
+        $body = '{"hello": "world"}';
+        $digest = $this->signer->createContentDigestHeader($body);
+
+        $request = new Request(
+            'POST',
+            'https://example.com/api',
+            [
+                'Host' => 'example.com',
+                'Content-Digest' => $digest
+            ],
+            $body
+        );
+
+        $signed = $this->signer->signRequest('("@method" "@target-uri" "host" "content-digest")', $request);
+        $this->assertTrue($this->signer->verifyRequest($signed));
+        $this->assertFalse($this->signer->verifyRequest($signed->withHeader('Host', 'attacker.example')));
+    }
+
     public function testEccSignatures(): void
     {
         $this->privateKey = file_get_contents(__DIR__ . '/keys/ecc-private.pem');

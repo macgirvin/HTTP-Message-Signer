@@ -186,7 +186,7 @@ There is currently no handling of Accept-Signature, as conflict negotiation depe
 
 Currently, PEM keys are supported as per the RFC examples. JWT/JWK keys are not yet fully supported. A number of encryption libraries are being used to obtain coverage of the entire suite of supported algorithms under PHP, and their key format support varies dramatically.  
 
-For `mldsa-44`, the private key is a raw 32-byte ML-DSA seed and the public key is the raw 1,312-byte verification key. Signatures are 2,420 bytes before Base64 encoding in the HTTP `Signature` header. This algorithm uses `paragonie/pqcrypto_compat`, whose maintainers note that it has not been independently audited; the optional `ext-pqcrypto` extension can be used for native acceleration.
+For `mldsa-44`, raw keys are supported (a 32-byte private seed and a 1,312-byte public verification key). Standard PEM keys are also accepted: an unencrypted PKCS#8 `PRIVATE KEY` in OpenSSL's ML-DSA-44 encoding and an SPKI `PUBLIC KEY`. The signer extracts the seed and public-key bytes, so no manual conversion is needed. OpenSSL 3.5 or later can generate these PEM keys. Signatures are 2,420 bytes before Base64 encoding in the HTTP `Signature` header. This algorithm uses `paragonie/pqcrypto_compat`, whose maintainers note that it has not been independently audited; the optional `ext-pqcrypto` extension can be used for native acceleration.
 
 JWT/JWK algorithm identifiers are permitted for any of the supported algorithms. For instance, 'RS256' and 'rsa-v1_5-sha256' are inter-changeable, depending on your application requirements. 
 
