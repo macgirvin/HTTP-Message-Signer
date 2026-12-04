@@ -7,13 +7,16 @@ use Bakame\Http\StructuredFields\InnerList;
 use Bakame\Http\StructuredFields\Item;
 use Bakame\Http\StructuredFields\OuterList;
 use Bakame\Http\StructuredFields\Parameters;
+use Code\Lib\Multibase;
 use Psr\Http\Message\MessageInterface;
 use Psr\Http\Message\RequestInterface;
 use Psr\Http\Message\ResponseInterface;
 use phpseclib\Crypt\RSA;
 use phpseclib3\Crypt\PublicKeyLoader;
 use ParagonIE\EasyECC\EasyECC;
+use ParagonIE\PQCrypto\Compat;
 use ParagonIE\EasyECC\ECDSA\{PublicKey, SecretKey};
+use StephenHill\Base58;
 
 
 class HttpMessageSigner
@@ -104,7 +107,6 @@ class HttpMessageSigner
                 return false;
             }
         }
-
         return $this->verify($headers, $interface);
     }
 
@@ -189,7 +191,6 @@ class HttpMessageSigner
 
         $signatureBase = implode("\n", $signatureComponents);
         return [$signatureInput, $signatureBase];
-
     }
 
     public function sign(array $headers, string $coveredFields, MessageInterface $interface): array
@@ -547,6 +548,7 @@ class HttpMessageSigner
             case 'ed25519':
                 return $this->ed25519Sign($data);
             case 'ES256':
+            case 'ecdsa-sha256':
             case 'ecdsa-p256-sha256':
                 return $this->ecdsa256Sign($data);
             case 'ES384':
@@ -566,6 +568,8 @@ class HttpMessageSigner
                 return base64_encode(hash_hmac('sha512', $data, $this->getPrivateKey(), true));
             case 'rsa-pss-sha512':
                 return $this->pss512Sign($data);
+            case 'mldsa-44':
+                return $this->mldsa44Sign($data);
             default:
                 throw new UnProcessableSignatureException("Unsupported algorithm: $algorithm");
         };
@@ -613,6 +617,8 @@ class HttpMessageSigner
                 );
             case 'rsa-pss-sha512':
                 return $this->pss512Verify($data, $signature);
+            case 'mldsa-44':
+                return $this->mldsa44Verify($data, $signature);
             default:
                 return false;
         }
@@ -770,8 +776,27 @@ class HttpMessageSigner
         return $verified;
     }
 
+    private function mldsa44Sign(string $data): string
+    {
+        try {
+            $signature = Compat::mldsa44_sign($this->getPrivateKey(), $data);
+        } catch (\Throwable $e) {
+            throw new UnProcessableSignatureException($e->getMessage(), 0, $e);
+        }
+        return base64_encode($signature->bytes());
+    }
 
-    /* parse a structed dict */
+    private function mldsa44Verify(string $data, string $signature): bool
+    {
+        try {
+            return Compat::mldsa44_verify($this->getPublicKey(), $signature, $data);
+        }
+        catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /* parse a structured dict */
 
     private function parseStructuredDict(string $headerValue)
     {

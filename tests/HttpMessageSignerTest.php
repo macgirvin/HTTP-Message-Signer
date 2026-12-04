@@ -6,6 +6,7 @@ use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
 use HttpSignature\HttpMessageSigner;
 use HttpSignature\Tests\Helpers\RawHttpBuilder;
+use ParagonIE\PQCrypto\Compat;
 
 final class HttpMessageSignerTest extends TestCase
 {
@@ -181,6 +182,43 @@ final class HttpMessageSignerTest extends TestCase
 
         $signed = $this->signer->signRequest('("@method" "@target-uri" "host" "content-digest")', $request);
         $this->assertTrue($this->signer->verifyRequest($signed));
+    }
+
+    public function testMldsa44Signatures(): void
+    {
+        ['signingKey' => $signingKey, 'verificationKey' => $verificationKey] = Compat::mldsa44_keygen();
+        $this->privateKey = $signingKey->bytes();
+        $this->publicKey = $verificationKey->bytes();
+
+        $this->assertSame(32, strlen($this->privateKey));
+        $this->assertSame(1312, strlen($this->publicKey));
+
+        $this->signer = (new HttpMessageSigner())
+            ->setPrivateKey($this->privateKey)
+            ->setPublicKey($this->publicKey)
+            ->setKeyId('test-key')
+            ->setAlgorithm('mldsa-44')
+            ->setCreated(time());
+
+        $body = '{"hello": "world"}';
+        $digest = $this->signer->createContentDigestHeader($body);
+
+        $request = new Request(
+            'POST',
+            'https://example.com/api',
+            [
+                'Host' => 'example.com',
+                'Content-Digest' => $digest
+            ],
+            $body
+        );
+
+        $signed = $this->signer->signRequest('("@method" "@target-uri" "host" "content-digest")', $request);
+        $signature = base64_decode(substr($signed->getHeaderLine('signature'), 6, -1), true);
+        $this->assertNotFalse($signature);
+        $this->assertSame(2420, strlen($signature));
+        $this->assertTrue($this->signer->verifyRequest($signed));
+        $this->assertFalse($this->signer->verifyRequest($signed->withHeader('Host', 'attacker.example')));
     }
 
     public function testEccSignatures(): void
