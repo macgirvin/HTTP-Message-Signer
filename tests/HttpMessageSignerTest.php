@@ -6,6 +6,7 @@ use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
 use HttpSignature\HttpMessageSigner;
 use HttpSignature\Tests\Helpers\RawHttpBuilder;
+use ParagonIE\PQCrypto\Compat;
 
 final class HttpMessageSignerTest extends TestCase
 {
@@ -39,6 +40,7 @@ final class HttpMessageSignerTest extends TestCase
                 'x-test' => '',
                 'Example-Dict' => '  a=1,    b=2;x=1;y=2,   c=(a   b   c), d ',
                 'Empty-List' => '',
+                'Another-Empty-List' => '',
             ]
         );
         /**
@@ -48,9 +50,10 @@ final class HttpMessageSignerTest extends TestCase
         $request = $request->withAddedHeader('Example-Header', 'of, commas');
         $request = $request->withHeader('If-None-Match', 'W/"abcdef", "ghijkl", *');
 
-        $coveredFields = '("example-header";bs "@method" "@path" "host" "if-none-match";sf "date" "date";sf "@request-target" "@target-uri" "@query-param";name="baz" "@query-param";name="bat" "example-dict" "example-dict";sf "example-dict";key="a" "example-dict";key="b" "example-dict";key="c" "example-dict";key="d" "empty-list";sf)';
+        $coveredFields = '("example-header";bs "@method" "@path" "host" "if-none-match";sf "date" "date";sf "@request-target" "@target-uri" "@query-param";name="baz" "@query-param";name="bat" "example-dict" "example-dict";sf "example-dict";key="a" "example-dict";key="b" "example-dict";key="c" "example-dict";key="d" "empty-list";sf "another-empty-list")';
         $this->signer->addStructuredFieldType(['example-dict' => 'dictionary']);
         $this->signer->addStructuredFieldType(['empty-list' => 'list']);
+        $this->signer->addStructuredFieldType(['another-empty-list' => 'list']);
         $request = $this->signer->signRequest($coveredFields, $request);
 
         $this->assertTrue($request->hasHeader('signature'));
@@ -76,7 +79,8 @@ final class HttpMessageSignerTest extends TestCase
         $this->assertContains('"example-dict";key="b": 2;x=1;y=2', $normalised);
         $this->assertContains('"example-dict";key="c": (a b c)', $normalised);
         $this->assertContains('"example-dict";key="d": ?1', $normalised);
-        $this->assertNotContains('"empty-list":', $normalised);
+        $this->assertNotContains('"empty-list":', $normalised, 'empty structured field lists parsed as structured fields should be ignored');
+        $this->assertContains('"another-empty-list": ', $normalised, 'empty structured field lists which are not parsed as structured fields should be included');
         $this->assertEquals($request->getRequestTarget(), '/resource?bat&baz=3');
 
         $isValid = $this->signer->verifyRequest($request);
@@ -178,6 +182,73 @@ final class HttpMessageSignerTest extends TestCase
 
         $signed = $this->signer->signRequest('("@method" "@target-uri" "host" "content-digest")', $request);
         $this->assertTrue($this->signer->verifyRequest($signed));
+    }
+
+    public function testMldsa44Signatures(): void
+    {
+        ['signingKey' => $signingKey, 'verificationKey' => $verificationKey] = Compat::mldsa44_keygen();
+        $this->privateKey = $signingKey->bytes();
+        $this->publicKey = $verificationKey->bytes();
+
+        $this->assertSame(32, strlen($this->privateKey));
+        $this->assertSame(1312, strlen($this->publicKey));
+
+        $this->signer = (new HttpMessageSigner())
+            ->setPrivateKey($this->privateKey)
+            ->setPublicKey($this->publicKey)
+            ->setKeyId('test-key')
+            ->setAlgorithm('mldsa-44')
+            ->setCreated(time());
+
+        $body = '{"hello": "world"}';
+        $digest = $this->signer->createContentDigestHeader($body);
+
+        $request = new Request(
+            'POST',
+            'https://example.com/api',
+            [
+                'Host' => 'example.com',
+                'Content-Digest' => $digest
+            ],
+            $body
+        );
+
+        $signed = $this->signer->signRequest('("@method" "@target-uri" "host" "content-digest")', $request);
+        $signature = base64_decode(substr($signed->getHeaderLine('signature'), 6, -1), true);
+        $this->assertNotFalse($signature);
+        $this->assertSame(2420, strlen($signature));
+        $this->assertTrue($this->signer->verifyRequest($signed));
+        $this->assertFalse($this->signer->verifyRequest($signed->withHeader('Host', 'attacker.example')));
+    }
+
+    public function testMldsa44PemKeySignatures(): void
+    {
+        $this->privateKey = file_get_contents(__DIR__ . '/keys/mldsa44-private.pem');
+        $this->publicKey = file_get_contents(__DIR__ . '/keys/mldsa44-public.pem');
+
+        $this->signer = (new HttpMessageSigner())
+            ->setPrivateKey($this->privateKey)
+            ->setPublicKey($this->publicKey)
+            ->setKeyId('test-key')
+            ->setAlgorithm('mldsa-44')
+            ->setCreated(time());
+
+        $body = '{"hello": "world"}';
+        $digest = $this->signer->createContentDigestHeader($body);
+
+        $request = new Request(
+            'POST',
+            'https://example.com/api',
+            [
+                'Host' => 'example.com',
+                'Content-Digest' => $digest
+            ],
+            $body
+        );
+
+        $signed = $this->signer->signRequest('("@method" "@target-uri" "host" "content-digest")', $request);
+        $this->assertTrue($this->signer->verifyRequest($signed));
+        $this->assertFalse($this->signer->verifyRequest($signed->withHeader('Host', 'attacker.example')));
     }
 
     public function testEccSignatures(): void

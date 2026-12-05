@@ -7,17 +7,22 @@ use Bakame\Http\StructuredFields\InnerList;
 use Bakame\Http\StructuredFields\Item;
 use Bakame\Http\StructuredFields\OuterList;
 use Bakame\Http\StructuredFields\Parameters;
+use Code\Lib\Multibase;
 use Psr\Http\Message\MessageInterface;
 use Psr\Http\Message\RequestInterface;
 use Psr\Http\Message\ResponseInterface;
 use phpseclib\Crypt\RSA;
 use phpseclib3\Crypt\PublicKeyLoader;
 use ParagonIE\EasyECC\EasyECC;
+use ParagonIE\PQCrypto\Compat;
 use ParagonIE\EasyECC\ECDSA\{PublicKey, SecretKey};
+use StephenHill\Base58;
 
 
 class HttpMessageSigner
 {
+    private const MLDSA44_OID = "\x60\x86\x48\x01\x65\x03\x04\x03\x11";
+
     private string $keyId;
     private string $privateKey;
     private string $publicKey;
@@ -104,7 +109,6 @@ class HttpMessageSigner
                 return false;
             }
         }
-
         return $this->verify($headers, $interface);
     }
 
@@ -189,7 +193,6 @@ class HttpMessageSigner
 
         $signatureBase = implode("\n", $signatureComponents);
         return [$signatureInput, $signatureBase];
-
     }
 
     public function sign(array $headers, string $coveredFields, MessageInterface $interface): array
@@ -547,6 +550,7 @@ class HttpMessageSigner
             case 'ed25519':
                 return $this->ed25519Sign($data);
             case 'ES256':
+            case 'ecdsa-sha256':
             case 'ecdsa-p256-sha256':
                 return $this->ecdsa256Sign($data);
             case 'ES384':
@@ -566,6 +570,8 @@ class HttpMessageSigner
                 return base64_encode(hash_hmac('sha512', $data, $this->getPrivateKey(), true));
             case 'rsa-pss-sha512':
                 return $this->pss512Sign($data);
+            case 'mldsa-44':
+                return $this->mldsa44Sign($data);
             default:
                 throw new UnProcessableSignatureException("Unsupported algorithm: $algorithm");
         };
@@ -613,6 +619,8 @@ class HttpMessageSigner
                 );
             case 'rsa-pss-sha512':
                 return $this->pss512Verify($data, $signature);
+            case 'mldsa-44':
+                return $this->mldsa44Verify($data, $signature);
             default:
                 return false;
         }
@@ -770,8 +778,141 @@ class HttpMessageSigner
         return $verified;
     }
 
+    private function mldsa44KeyBytes(string $key, bool $privateKey): string
+    {
+        if (!str_starts_with($key, '-----BEGIN ')) {
+            return $key;
+        }
 
-    /* parse a structed dict */
+        $label = $privateKey ? 'PRIVATE KEY' : 'PUBLIC KEY';
+        $marker = preg_quote($label, '/');
+        if (!preg_match('/\A-----BEGIN ' . $marker . '-----\s*(.*?)\s*-----END ' . $marker . '-----\s*\z/s', $key, $matches)) {
+            throw new \UnexpectedValueException('Invalid ML-DSA-44 PEM key');
+        }
+        $der = base64_decode(preg_replace('/\s+/', '', $matches[1]), true);
+        if ($der === false) {
+            throw new \UnexpectedValueException('Invalid ML-DSA-44 PEM key');
+        }
+
+        $offset = 0;
+        $container = $this->mldsa44ReadDerValue($der, $offset, 0x30);
+        if ($offset !== strlen($der)) {
+            throw new \UnexpectedValueException('Invalid ML-DSA-44 DER key');
+        }
+
+        $offset = 0;
+        if ($privateKey) {
+            $version = $this->mldsa44ReadDerValue($container, $offset, 0x02);
+            if ($version !== "\x00") {
+                throw new \UnexpectedValueException('Invalid ML-DSA-44 PKCS#8 key version');
+            }
+        }
+
+        $algorithmIdentifier = $this->mldsa44ReadDerValue($container, $offset, 0x30);
+        $this->mldsa44ValidateAlgorithmIdentifier($algorithmIdentifier);
+        $keyData = $this->mldsa44ReadDerValue($container, $offset, $privateKey ? 0x04 : 0x03);
+        if ($offset !== strlen($container)) {
+            throw new \UnexpectedValueException('Invalid ML-DSA-44 DER key');
+        }
+
+        if (!$privateKey) {
+            if ($keyData === '' || $keyData[0] !== "\x00") {
+                throw new \UnexpectedValueException('Invalid ML-DSA-44 public key bit string');
+            }
+            $keyBytes = substr($keyData, 1);
+            if (strlen($keyBytes) !== Compat::MLDSA44_VERIFYINGKEY_BYTES) {
+                throw new \UnexpectedValueException('Invalid ML-DSA-44 public key size');
+            }
+            return $keyBytes;
+        }
+
+        if (strlen($keyData) === Compat::MLDSA44_SIGNINGKEY_BYTES) {
+            return $keyData;
+        }
+
+        $offset = 0;
+        $privateKeySequence = $this->mldsa44ReadDerValue($keyData, $offset, 0x30);
+        if ($offset !== strlen($keyData)) {
+            throw new \UnexpectedValueException('Invalid ML-DSA-44 private key');
+        }
+        $offset = 0;
+        $seed = $this->mldsa44ReadDerValue($privateKeySequence, $offset, 0x04);
+        $expandedPrivateKey = $this->mldsa44ReadDerValue($privateKeySequence, $offset, 0x04);
+        if (
+            strlen($seed) !== Compat::MLDSA44_SIGNINGKEY_BYTES
+            || strlen($expandedPrivateKey) !== 2560
+            || $offset !== strlen($privateKeySequence)
+        ) {
+            throw new \UnexpectedValueException('Invalid ML-DSA-44 private key');
+        }
+
+        return $seed;
+    }
+
+    private function mldsa44ValidateAlgorithmIdentifier(string $algorithmIdentifier): void
+    {
+        $offset = 0;
+        $oid = $this->mldsa44ReadDerValue($algorithmIdentifier, $offset, 0x06);
+        if ($oid !== self::MLDSA44_OID || $offset !== strlen($algorithmIdentifier)) {
+            throw new \UnexpectedValueException('PEM key is not an ML-DSA-44 key');
+        }
+    }
+
+    private function mldsa44ReadDerValue(string $der, int &$offset, int $tag): string
+    {
+        $derLength = strlen($der);
+        if ($offset >= $derLength || ord($der[$offset]) !== $tag) {
+            throw new \UnexpectedValueException('Invalid ML-DSA-44 DER key');
+        }
+        ++$offset;
+
+        if ($offset >= $derLength) {
+            throw new \UnexpectedValueException('Invalid ML-DSA-44 DER key');
+        }
+        $length = ord($der[$offset++]);
+        if (($length & 0x80) !== 0) {
+            $lengthBytes = $length & 0x7f;
+            if ($lengthBytes === 0 || $lengthBytes > 4 || $offset + $lengthBytes > $derLength || ord($der[$offset]) === 0) {
+                throw new \UnexpectedValueException('Invalid ML-DSA-44 DER key');
+            }
+            $length = 0;
+            for ($i = 0; $i < $lengthBytes; ++$i) {
+                $length = ($length << 8) | ord($der[$offset++]);
+            }
+            if ($length < 0x80) {
+                throw new \UnexpectedValueException('Invalid ML-DSA-44 DER key');
+            }
+        }
+
+        if ($length > $derLength - $offset) {
+            throw new \UnexpectedValueException('Invalid ML-DSA-44 DER key');
+        }
+        $value = substr($der, $offset, $length);
+        $offset += $length;
+        return $value;
+    }
+
+    private function mldsa44Sign(string $data): string
+    {
+        try {
+            $signature = Compat::mldsa44_sign($this->mldsa44KeyBytes($this->getPrivateKey(), true), $data);
+        } catch (\Throwable $e) {
+            throw new UnProcessableSignatureException($e->getMessage(), 0, $e);
+        }
+        return base64_encode($signature->bytes());
+    }
+
+    private function mldsa44Verify(string $data, string $signature): bool
+    {
+        try {
+            return Compat::mldsa44_verify($this->mldsa44KeyBytes($this->getPublicKey(), false), $signature, $data);
+        }
+        catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /* parse a structured dict */
 
     private function parseStructuredDict(string $headerValue)
     {
